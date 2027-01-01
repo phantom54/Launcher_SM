@@ -447,6 +447,14 @@ static const Patch patches_v39_1[] = {
     { 0x19EACFDULL, {0xE8,0x0E,0x04,0xAA,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
 };
 
+static const Patch patches_v40_0[] = {
+    { 0x195B630ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
+    { 0x195B50AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
+    { 0xA49D64ULL,  {0x74}, 1, {0xEB}, 1 },
+    { 0x1A2C70EULL, {0xE8,0x9D,0xBC,0xB7,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
+    { 0x1A2C39DULL, {0xE8,0x0E,0xC0,0xB7,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
+};
+
 
 static const Version versions[] = {
     { patches_v30_0, sizeof(patches_v30_0) / sizeof(patches_v30_0[0]) },
@@ -469,7 +477,8 @@ static const Version versions[] = {
     { patches_v38_0, sizeof(patches_v38_0) / sizeof(patches_v38_0[0]) },
     { patches_v38_1, sizeof(patches_v38_1) / sizeof(patches_v38_1[0]) },
     { patches_v39_0, sizeof(patches_v39_0) / sizeof(patches_v39_0[0]) },
-    { patches_v39_1, sizeof(patches_v39_1) / sizeof(patches_v39_1[0]) }
+    { patches_v39_1, sizeof(patches_v39_1) / sizeof(patches_v39_1[0]) },
+    { patches_v40_0, sizeof(patches_v40_0) / sizeof(patches_v40_0[0]) }
 };
 
 static const SIZE_T versions_count = sizeof(versions) / sizeof(versions[0]);
