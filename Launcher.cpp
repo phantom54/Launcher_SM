@@ -16,7 +16,6 @@ struct PatchOffset {
     SIZE_T bytes_len;
     u8 expect[MAX_EXPECT_VARIANTS][MAX_PATCH_BYTES];
     SIZE_T expect_len;
-    SIZE_T expect_count;
 };
 
 struct PatchAOB {
@@ -24,19 +23,6 @@ struct PatchAOB {
     SIZE_T pattern_len;
     const PatchOffset* writes;
     SIZE_T writes_count;
-};
-
-struct Patch {
-    u64 offset;
-    u8 expect[MAX_PATCH_BYTES];
-    SIZE_T expect_len;
-    u8 bytes[MAX_PATCH_BYTES];
-    SIZE_T bytes_len;
-};
-
-struct Version {
-    const Patch* patches;
-    SIZE_T patch_count;
 };
 
 BOOL GetModuleInfo(DWORD pid, const wchar_t* moduleName, u64* base, SIZE_T* size) {
@@ -79,30 +65,6 @@ BOOL WriteBytes(HANDLE hProc, u64 addr, const u8* data, SIZE_T data_len) {
     return ok && written == data_len;
 }
 
-BOOL PatchDirectAddresses(HANDLE hProc, u64 moduleBase, const Version* ver) {
-    if (!ver) return FALSE;
-    BOOL allAlreadyApplied = TRUE;
-    for (SIZE_T i = 0; i < ver->patch_count; ++i) {
-        const Patch* p = &ver->patches[i];
-        if (p->bytes_len == 0 || !ReadAndCompare(hProc, moduleBase + p->offset, p->bytes, p->bytes_len)) {
-            allAlreadyApplied = FALSE;
-            break;
-        }
-    }
-    if (allAlreadyApplied) return TRUE;
-
-    for (SIZE_T i = 0; i < ver->patch_count; ++i) {
-        const Patch* p = &ver->patches[i];
-        if (p->expect_len == 0 || !ReadAndCompare(hProc, moduleBase + p->offset, p->expect, p->expect_len)) return FALSE;
-    }
-
-    for (SIZE_T i = 0; i < ver->patch_count; ++i) {
-        const Patch* p = &ver->patches[i];
-        if (!WriteBytes(hProc, moduleBase + p->offset, p->bytes, p->bytes_len)) return FALSE;
-    }
-    return TRUE;
-}
-
 struct AOBResults {
     u64* results;
     SIZE_T count;
@@ -116,8 +78,7 @@ AOBResults AOBScanBuffer(const u8* buffer, SIZE_T size, u64 base, const u8* patt
     results.results = (u64*)LocalAlloc(LPTR, cap * sizeof(u64));
     if (!results.results) return results;
 
-    const u8* bufEnd = buffer + size;
-    const u8* lastStart = bufEnd - pattern_len;
+    const u8* lastStart = buffer + size - pattern_len;
     const u8 first = pattern[0];
     const u8* p = buffer;
 
@@ -158,41 +119,29 @@ void FreeAOBResults(AOBResults* results) {
     }
 }
 
-static void ToggleProcessThreads(HANDLE hProcess, BOOL suspend) {
-    DWORD pid = GetProcessId(hProcess);
-    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (hSnap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te; te.dwSize = sizeof(te);
-    if (Thread32First(hSnap, &te)) {
-        do {
-            if (te.th32OwnerProcessID == pid) {
-                HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-                if (hThread) {
-                    if (suspend) SuspendThread(hThread);
-                    else ResumeThread(hThread);
-                    CloseHandle(hThread);
-                }
-            }
-        } while (Thread32Next(hSnap, &te));
-    }
-    CloseHandle(hSnap);
+// Suspend / resume the whole process at once (ntdll, undocumented API)
+typedef LONG (NTAPI *NtProcessFn)(HANDLE);
+
+static void CallNtProcess(const char* name, HANDLE hProcess) {
+    NtProcessFn fn = (NtProcessFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
+    if (fn) fn(hProcess);
 }
 
-void SuspendProcess(HANDLE hProcess) { ToggleProcessThreads(hProcess, TRUE); }
-void ResumeProcess(HANDLE hProcess)  { ToggleProcessThreads(hProcess, FALSE); }
+void SuspendProcess(HANDLE hProcess) { CallNtProcess("NtSuspendProcess", hProcess); }
+void ResumeProcess(HANDLE hProcess)  { CallNtProcess("NtResumeProcess", hProcess); }
 
 static const PatchOffset patch1_writes[] = {
-    { 0xA6,   {0x48,0xE9}, 2, {{0x0F,0x84}, {0x48,0xE9}}, 2, 2 },
-    { -0x80,  {0x48,0xE9}, 2, {{0x0F,0x84}, {0x48,0xE9}}, 2, 2 }
+    { 0xA6,   {0x48,0xE9}, 2, {{0x0F,0x84}, {0x48,0xE9}}, 2 },
+    { -0x80,  {0x48,0xE9}, 2, {{0x0F,0x84}, {0x48,0xE9}}, 2 }
 };
 
 static const PatchOffset patch2_writes[] = {
-    { 0xA, {0xEB}, 1, {{0x74}, {0xEB}}, 1, 2 } //save/load (in game)
+    { 0xA, {0xEB}, 1, {{0x74}, {0xEB}}, 1 } //save/load (in game)
 };
 
 static const PatchOffset patch3_writes[] = {
-    { 0x1A,   {0xE9,0x25,0x00,0x00,0x00}, 5, {{0xE8}, {0xE9}}, 1, 2 }, //load (in game)
-    { -0x357, {0xE9,0x1E,0x03,0x00,0x00}, 5, {{0xE8}, {0xE9}}, 1, 2 }  //load (in game) system.smg
+    { 0x1A,   {0xE9,0x25,0x00,0x00,0x00}, 5, {{0xE8}, {0xE9}}, 1 }, //load (in game)
+    { -0x357, {0xE9,0x1E,0x03,0x00,0x00}, 5, {{0xE8}, {0xE9}}, 1 }  //load (in game) system.smg
 };
 
 static const PatchAOB aob_patches[] = {
@@ -229,7 +178,7 @@ static const PatchAOB aob_patches[] = {
 
 static const SIZE_T aob_patches_count = sizeof(aob_patches) / sizeof(aob_patches[0]);
 
-void FallbackAOB(HANDLE hProc, u64 moduleBase, SIZE_T moduleSize) {
+void ApplyPatches(HANDLE hProc, u64 moduleBase, SIZE_T moduleSize) {
     if (!moduleSize) return;
     SuspendProcess(hProc);
 
@@ -242,32 +191,16 @@ void FallbackAOB(HANDLE hProc, u64 moduleBase, SIZE_T moduleSize) {
                 const PatchAOB* patch = &aob_patches[i];
                 AOBResults results = AOBScanBuffer(buffer, bytesRead, moduleBase, patch->pattern, patch->pattern_len);
 
-                if (results.count == 0) {
-                    FreeAOBResults(&results);
-                    continue;
-                }
-
                 for (SIZE_T j = 0; j < results.count; j++) {
                     u64 addr = results.results[j];
 
                     for (SIZE_T k = 0; k < patch->writes_count; k++) {
                         const PatchOffset* w = &patch->writes[k];
-                        BOOL shouldPatch = FALSE;
-
-                        if (w->expect_count == 0) {
-                            shouldPatch = TRUE;
-                        } else {
-                            for (SIZE_T m = 0; m < w->expect_count; m++) {
-                                if (w->expect_len == 0) { shouldPatch = TRUE; break; }
-                                if (ReadAndCompare(hProc, addr + w->offset, w->expect[m], w->expect_len)) {
-                                    shouldPatch = TRUE;
-                                    break;
-                                }
+                        for (SIZE_T m = 0; m < MAX_EXPECT_VARIANTS; m++) {
+                            if (ReadAndCompare(hProc, addr + w->offset, w->expect[m], w->expect_len)) {
+                                WriteBytes(hProc, addr + w->offset, w->bytes, w->bytes_len);
+                                break;
                             }
-                        }
-
-                        if (shouldPatch && w->bytes_len > 0) {
-                            WriteBytes(hProc, addr + w->offset, w->bytes, w->bytes_len);
                         }
                     }
                 }
@@ -279,238 +212,6 @@ void FallbackAOB(HANDLE hProc, u64 moduleBase, SIZE_T moduleSize) {
     }
 
     ResumeProcess(hProc);
-}
-
-static const Patch patches_v30_0[] = {
-    { 0x11F008DULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x11EFF5BULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x19DF22DULL, {0x74}, 1, {0xEB}, 1 }
-};
-
-static const Patch patches_v30_1[] = {
-    { 0x120979BULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x120967AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x63E93DULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x134AE79ULL, {0xE8,0x22,0x0F,0xE0,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x134AB07ULL, {0xE8,0x94,0x12,0xE0,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v30_2[] = {
-    { 0x13D34A0ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x13D337AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x6931F4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x14B15BEULL, {0xE8,0xED,0xB1,0xCD,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x14B124DULL, {0xE8,0x5E,0xB5,0xCD,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v31_0[] = {
-    { 0x15591F0ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x15590CAULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x796164ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x1617EFEULL, {0xE8,0x5D,0x18,0xC5,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x1617B8DULL, {0xE8,0xCE,0x1B,0xC5,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v31_1[] = {
-    { 0x1462D90ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x1462C6AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x6F9BE4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x153D86EULL, {0xE8,0x1D,0x7A,0xD6,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x153D4FDULL, {0xE8,0x8E,0x7D,0xD6,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v32_0[] = {
-    { 0x1590280ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x159015AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x6E3E74ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x160C9CEULL, {0xE8,0x8D,0x3D,0xD8,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x160C65DULL, {0xE8,0xFE,0x40,0xD8,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v32_1[] = {
-    { 0x15AC0C0ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x15ABF9AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x7B7AF4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x16BF21EULL, {0xE8,0xCD,0x17,0xCE,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x16BEEADULL, {0xE8,0x3E,0x1B,0xCE,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v33_0[] = {
-    { 0x1772F10ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x1772DEAULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x8AD0D4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x17935DEULL, {0xE8,0x4D,0xA7,0xC5,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x179326DULL, {0xE8,0xBE,0xAA,0xC5,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v33_1[] = {
-    { 0x175F480ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x175F35AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x831D64ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x1822DEEULL, {0xE8,0xDD,0xC3,0xC6,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x1822A7DULL, {0xE8,0x4E,0xC7,0xC6,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v34_0[] = {
-    { 0x1712E10ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x1712CEAULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x83A424ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x17999AEULL, {0xE8,0xED,0x28,0xCA,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x179963DULL, {0xE8,0x5E,0x2C,0xCA,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v34_1[] = {
-    { 0x185A190ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x185A06AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x824CF4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x181CE7EULL, {0xE8,0xCD,0xDB,0xCE,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x181CB0DULL, {0xE8,0x3E,0xDF,0xCE,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v35_0[] = {
-    { 0x1867B70ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x1867A4AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x92BC44ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x198336EULL, {0xE8,0x2D,0x81,0xC2,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x1982FFDULL, {0xE8,0x9E,0x84,0xC2,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v35_1[] = {
-    { 0x181DA90ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x181D96AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x9DDB94ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x192AC8EULL, {0xE8,0x1D,0x55,0xC6,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x192A91DULL, {0xE8,0x8E,0x58,0xC6,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v36_0[] = {
-    { 0x16D1A50ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x16D192AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x8AC9F4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x17BC65EULL, {0xE8,0x8D,0xE2,0xB8,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x17BC2EDULL, {0xE8,0xFE,0xE5,0xB8,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v36_1[] = {
-    { 0x1784A60ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x178493AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x957AB4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x18475FEULL, {0xE8,0x2D,0x5E,0xBF,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x184728DULL, {0xE8,0x9E,0x61,0xBF,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v37_0[] = {
-    { 0x1802800ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x18026DAULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x988924ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x18CEB3EULL, {0xE8,0x4D,0xA3,0xC8,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x18CE7CDULL, {0xE8,0xBE,0xA6,0xC8,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v37_1[] = {
-    { 0x17C07A0ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x17C067AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x8CFDA4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x184AD7EULL, {0xE8,0xED,0xF8,0xB9,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x184AA0DULL, {0xE8,0x5E,0xFC,0xB9,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v38_0[] = {
-    { 0x182A880ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x182A75AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x947B74ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x184319EULL, {0xE8,0x1D,0xF8,0xCB,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x1842E2DULL, {0xE8,0x8E,0xFB,0xCB,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v38_1[] = {
-    { 0x185BD30ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x185BC0AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x9B99D4ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x194E78EULL, {0xE8,0x4D,0xF1,0xAE,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x194E41DULL, {0xE8,0xBE,0xF4,0xAE,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v39_0[] = {
-    { 0x1800B60ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x1800A3AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x8D0F24ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x18D9FCEULL, {0xE8,0x1D,0x6E,0xC5,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x18D9C5DULL, {0xE8,0x8E,0x71,0xC5,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v39_1[] = {
-    { 0x18A97F0ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x18A96CAULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0xA5DE94ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x19EB06EULL, {0xE8,0x9D,0x00,0xAA,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x19EACFDULL, {0xE8,0x0E,0x04,0xAA,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-static const Patch patches_v40_0[] = {
-    { 0x195B630ULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0x195B50AULL, {0x0F,0x84}, 2, {0x48,0xE9}, 2 },
-    { 0xA49D64ULL,  {0x74}, 1, {0xEB}, 1 },
-    { 0x1A2C70EULL, {0xE8,0x9D,0xBC,0xB7,0x01}, 5, {0xE9,0x25,0x00,0x00,0x00}, 5 },
-    { 0x1A2C39DULL, {0xE8,0x0E,0xC0,0xB7,0x01}, 5, {0xE9,0x1E,0x03,0x00,0x00}, 5 }
-};
-
-
-static const Version versions[] = {
-    { patches_v30_0, sizeof(patches_v30_0) / sizeof(patches_v30_0[0]) },
-    { patches_v30_1, sizeof(patches_v30_1) / sizeof(patches_v30_1[0]) },
-    { patches_v30_2, sizeof(patches_v30_2) / sizeof(patches_v30_2[0]) },
-    { patches_v31_0, sizeof(patches_v31_0) / sizeof(patches_v31_0[0]) },
-    { patches_v31_1, sizeof(patches_v31_1) / sizeof(patches_v31_1[0]) },
-    { patches_v32_0, sizeof(patches_v32_0) / sizeof(patches_v32_0[0]) },
-    { patches_v32_1, sizeof(patches_v32_1) / sizeof(patches_v32_1[0]) },
-    { patches_v33_0, sizeof(patches_v33_0) / sizeof(patches_v33_0[0]) },
-    { patches_v33_1, sizeof(patches_v33_1) / sizeof(patches_v33_1[0]) },
-    { patches_v34_0, sizeof(patches_v34_0) / sizeof(patches_v34_0[0]) },
-    { patches_v34_1, sizeof(patches_v34_1) / sizeof(patches_v34_1[0]) },
-    { patches_v35_0, sizeof(patches_v35_0) / sizeof(patches_v35_0[0]) },
-    { patches_v35_1, sizeof(patches_v35_1) / sizeof(patches_v35_1[0]) },
-    { patches_v36_0, sizeof(patches_v36_0) / sizeof(patches_v36_0[0]) },
-    { patches_v36_1, sizeof(patches_v36_1) / sizeof(patches_v36_1[0]) },
-    { patches_v37_0, sizeof(patches_v37_0) / sizeof(patches_v37_0[0]) },
-    { patches_v37_1, sizeof(patches_v37_1) / sizeof(patches_v37_1[0]) },
-    { patches_v38_0, sizeof(patches_v38_0) / sizeof(patches_v38_0[0]) },
-    { patches_v38_1, sizeof(patches_v38_1) / sizeof(patches_v38_1[0]) },
-    { patches_v39_0, sizeof(patches_v39_0) / sizeof(patches_v39_0[0]) },
-    { patches_v39_1, sizeof(patches_v39_1) / sizeof(patches_v39_1[0]) },
-    { patches_v40_0, sizeof(patches_v40_0) / sizeof(patches_v40_0[0]) }
-};
-
-static const SIZE_T versions_count = sizeof(versions) / sizeof(versions[0]);
-
-static BOOL CALLBACK EnumWindowsProc_FindProcesses(HWND hWnd, LPARAM lParam) {
-    struct ProcessList {
-        DWORD pids[10];
-        int count;
-    } *list = (struct ProcessList*)lParam;
-    if (list->count >= 10) return FALSE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hWnd, &pid);
-    if (pid) {
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (hProc) {
-            WCHAR exeName[MAX_PATH] = {};
-            DWORD size = MAX_PATH;
-            if (QueryFullProcessImageNameW(hProc, 0, exeName, &size)) {
-                const WCHAR* name = wcsrchr(exeName, L'\\');
-                name = name ? name + 1 : exeName;
-                if (_wcsicmp(name, L"Seaside Mystery.exe") == 0) {
-                    BOOL already = FALSE;
-                    for (int i = 0; i < list->count; i++) {
-                        if (list->pids[i] == pid) { already = TRUE; break; }
-                    }
-                    if (!already) list->pids[list->count++] = pid;
-                }
-            }
-            CloseHandle(hProc);
-        }
-    }
-    return TRUE;
 }
 
 static int FindProcessesByName(const WCHAR* exeName, DWORD* pids, int maxCount) {
@@ -530,12 +231,10 @@ static int FindProcessesByName(const WCHAR* exeName, DWORD* pids, int maxCount) 
     return count;
 }
 
-int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
-                    _In_ PWSTR lpCmdLine, _In_ int nShowCmd) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     BOOL attachMode = FALSE;
     {
-        WCHAR* cmdLine = GetCommandLineW();
-        WCHAR* p = cmdLine;
+        WCHAR* p = GetCommandLineW();
         while (*p) {
             if (*p == L'-' || *p == L'/') {
                 if (p[1] == L'a' && (p[2] == L' ' || p[2] == L'\0' || p[2] == L'\t')) {
@@ -565,17 +264,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
             SIZE_T moduleSize = 0;
             if (!GetModuleInfo(pid, L"GameAssembly.dll", &base, &moduleSize)) continue;
 
-            HANDLE hProc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
+            HANDLE hProc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME, FALSE, pid);
             if (!hProc) continue;
 
-            BOOL applied = FALSE;
-            for (SIZE_T j = 0; j < versions_count; ++j) {
-                if (PatchDirectAddresses(hProc, base, &versions[j])) { applied = TRUE; break; }
-            }
-
-            if (!applied) {
-                FallbackAOB(hProc, base, moduleSize);
-            }
+            ApplyPatches(hProc, base, moduleSize);
 
             CloseHandle(hProc);
         }
@@ -619,7 +311,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     }
     if (!base) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); return 1; }
 
-    HANDLE hProc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    HANDLE hProc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME, FALSE, pid);
     if (!hProc) {
         MessageBoxW(NULL, L"Failed to access game process", L"Launcher", MB_OK | MB_ICONERROR);
         CloseHandle(pi.hProcess);
@@ -627,14 +319,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
         return 1;
     }
 
-    BOOL applied = FALSE;
-    for (SIZE_T i = 0; i < versions_count; ++i) {
-        if (PatchDirectAddresses(hProc, base, &versions[i])) { applied = TRUE; break; }
-    }
-
-    if (!applied) {
-        FallbackAOB(hProc, base, moduleSize);
-    }
+    ApplyPatches(hProc, base, moduleSize);
 
     CloseHandle(hProc);
     CloseHandle(pi.hProcess);
